@@ -83,6 +83,12 @@ object FlutterPluginUtils {
         "https://docs.flutter.dev/release/breaking-changes/migrate-to-built-in-kotlin/for-app-developers#report-incompatible-kotlin-gradle-plugin-usage-to-plugin-authors"
 
     /**
+     * The plugin id the Kotlin Gradle Plugin (KGP) registers itself under. The `kotlin-android`
+     * alias resolves to this id, so it identifies KGP however it was declared.
+     */
+    internal const val KOTLIN_ANDROID_PLUGIN_ID = "org.jetbrains.kotlin.android"
+
+    /**
      * Matches the AGP application plugin declaration in Kotlin DSL (`build.gradle.kts`).
      * Targets `id("com.android.application")` or `alias(libs.plugins.android.application)`
      * within a `plugins { ... }` block.
@@ -566,9 +572,12 @@ object FlutterPluginUtils {
     @JvmStatic
     @JvmName("detectApplyingKotlinGradlePlugin")
     internal fun detectApplyingKotlinGradlePlugin(project: Project) {
-        val pluginsWithKGPAppliedList = mutableListOf<String>()
+        // Subprojects whose build script declares KGP. The script scan cannot evaluate
+        // conditionals, so these are only candidates: the declaration may sit inside a guard that
+        // skips it. They are narrowed down to the ones that really applied KGP below.
+        val pluginsDeclaringKgp = mutableListOf<Project>()
         val agpVersion = VersionFetcher.getAGPVersion(project)
-        var shouldLogForApp = false
+        var appDeclaringKgp: Project? = null
         project.rootProject.subprojects {
             val pluginState = getSubprojectPluginState(this) ?: return@subprojects
 
@@ -591,16 +600,16 @@ object FlutterPluginUtils {
 
             // Apply AGP exists and Apply KGP also exists in build.gradle
             if (pluginState.hasAppPlugin && pluginState.hasKgpPlugin) {
-                shouldLogForApp = true
+                appDeclaringKgp = this
             }
 
             if (pluginState.hasLibPlugin && pluginState.hasKgpPlugin) {
-                pluginsWithKGPAppliedList.add(name)
+                pluginsDeclaringKgp.add(this)
             }
         }
 
         // If no imperative apply KGP declarations were found, there is nothing to log.
-        if (!shouldLogForApp && pluginsWithKGPAppliedList.isEmpty()) {
+        if (appDeclaringKgp == null && pluginsDeclaringKgp.isEmpty()) {
             return
         }
 
@@ -608,6 +617,16 @@ object FlutterPluginUtils {
             if (agpVersion == null || agpVersion.major < 9) {
                 return@projectsEvaluated
             }
+            // Every project has been evaluated by this point, so the plugin container reports
+            // whether KGP was actually applied. Guarded declarations, such as the
+            // `if (!builtInKotlinEnabled) { apply plugin: 'kotlin-android' }` pattern plugins use
+            // to support both configurations, match the script scan but apply nothing here, and
+            // warning about them would send developers chasing plugins that already migrated.
+            val pluginsWithKGPAppliedList =
+                pluginsDeclaringKgp
+                    .filter { it.plugins.hasPlugin(KOTLIN_ANDROID_PLUGIN_ID) }
+                    .map { it.name }
+            val shouldLogForApp = appDeclaringKgp?.plugins?.hasPlugin(KOTLIN_ANDROID_PLUGIN_ID) == true
             if (shouldLogForApp) {
                 project.logger.error(
                     """

@@ -17,6 +17,7 @@ import com.flutter.gradle.FlutterPluginUtils.BUILT_IN_KOTLIN_DOCS
 import com.flutter.gradle.FlutterPluginUtils.BUILT_IN_KOTLIN_DOCS_FOR_APPS
 import com.flutter.gradle.FlutterPluginUtils.BUILT_IN_KOTLIN_DOCS_FOR_PLUGINS
 import com.flutter.gradle.FlutterPluginUtils.BUILT_IN_KOTLIN_DOCS_TO_REPORT_UNMIGRATED_PLUGINS
+import com.flutter.gradle.FlutterPluginUtils.KOTLIN_ANDROID_PLUGIN_ID
 import com.flutter.gradle.FlutterPluginUtils.detectApplyingKotlinGradlePlugin
 import com.flutter.gradle.plugins.PluginHandler
 import com.flutter.gradle.tasks.PrintTask
@@ -70,11 +71,15 @@ import kotlin.test.assertTrue
  *           For more details, see [Gradle Plugins Block Docs](https://docs.gradle.org/current/userguide/plugins_intermediate.html#sec:plugins_block).
  * @property imperativelyAppliedPlugins Plugins applied via the imperative `apply plugin:` statement.
  *           For more details, see [Gradle Old Plugin Application Docs](https://docs.gradle.org/current/userguide/plugins_intermediate.html#sec:old_plugin_application).
+ * @property guardedPlugins Plugins whose `apply plugin:` statement is wrapped in a conditional that
+ *           is false at build time, so the declaration is present in the build script but the
+ *           plugin is never applied.
  */
 private data class SubprojectConfig(
     val name: String,
     val declarativelyAppliedPlugins: List<String> = emptyList(),
-    val imperativelyAppliedPlugins: List<String> = emptyList()
+    val imperativelyAppliedPlugins: List<String> = emptyList(),
+    val guardedPlugins: List<String> = emptyList()
 )
 
 private class TestEnvironment(
@@ -734,7 +739,8 @@ class FlutterPluginUtilsTest {
     private fun writeBuildFile(
         buildFile: File,
         declarativelyAppliedPlugins: List<String> = emptyList(),
-        imperativelyAppliedPlugins: List<String> = emptyList()
+        imperativelyAppliedPlugins: List<String> = emptyList(),
+        guardedPlugins: List<String> = emptyList()
     ) {
         buildFile.apply {
             parentFile.mkdirs()
@@ -759,7 +765,21 @@ class FlutterPluginUtilsTest {
                 } else {
                     ""
                 }
-            writeText(declarativeBlock + imperativeBlock)
+            val guardedBlock =
+                if (guardedPlugins.isNotEmpty()) {
+                    // Expected output of guardedBlock if guardedPlugins contains ["kotlin-android"]:
+                    // def builtInKotlinEnabled = (project.findProperty('android.builtInKotlin') ?: 'false').toString().toBoolean()
+                    // if (!builtInKotlinEnabled) {
+                    //     apply plugin: 'kotlin-android'
+                    // }
+                    "def builtInKotlinEnabled = (project.findProperty('android.builtInKotlin') ?: 'false').toString().toBoolean()\n" +
+                        "if (!builtInKotlinEnabled) {\n" +
+                        guardedPlugins.joinToString("\n") { "    apply plugin: '$it'" } +
+                        "\n}\n"
+                } else {
+                    ""
+                }
+            writeText(declarativeBlock + imperativeBlock + guardedBlock)
         }
     }
 
@@ -1326,7 +1346,9 @@ class FlutterPluginUtilsTest {
                 tempDir: Path,
                 projectName: String,
                 declarativelyAppliedPlugins: List<String> = emptyList(),
-                imperativelyAppliedPlugins: List<String> = emptyList()
+                imperativelyAppliedPlugins: List<String> = emptyList(),
+                guardedPlugins: List<String> = emptyList(),
+                builtInKotlinEnabled: Boolean = false
             ): Project {
                 val rootDir = tempDir.toFile()
                 every { rootProject.file("gradle.properties") } returns File(rootDir, "gradle.properties")
@@ -1334,7 +1356,7 @@ class FlutterPluginUtilsTest {
 
                 val projectDir = tempDir.resolve(projectName).toFile().apply { mkdirs() }
                 val buildGradleFile = File(projectDir, "build.gradle")
-                writeBuildFile(buildGradleFile, declarativelyAppliedPlugins, imperativelyAppliedPlugins)
+                writeBuildFile(buildGradleFile, declarativelyAppliedPlugins, imperativelyAppliedPlugins, guardedPlugins)
                 val pluginManager = mockk<PluginManager>(relaxed = true)
                 val project = mockk<Project>()
                 every { project.name } returns projectName
@@ -1354,6 +1376,13 @@ class FlutterPluginUtilsTest {
                     val action = args[1] as Action<org.gradle.api.Plugin<*>>
                     action.execute(mockk(relaxed = true))
                 }
+                // The plugin container reflects what was actually applied: an unconditional
+                // declaration always lands in it, a guarded one only when its guard passes.
+                val kgpAliases = setOf("kotlin-android", KOTLIN_ANDROID_PLUGIN_ID)
+                val appliedKgp =
+                    (declarativelyAppliedPlugins + imperativelyAppliedPlugins).any { it in kgpAliases } ||
+                        (!builtInKotlinEnabled && guardedPlugins.any { it in kgpAliases })
+                every { pluginContainer.hasPlugin(KOTLIN_ANDROID_PLUGIN_ID) } returns appliedKgp
                 every { project.plugins } returns pluginContainer
 
                 return project
@@ -1375,12 +1404,17 @@ class FlutterPluginUtilsTest {
                 }
                 every { VersionFetcher.getAGPVersion(any()) } returns agpVersion
 
+                // Mirrors isBuiltInKotlinEnabled: on by default from AGP 9 unless opted out of.
+                val builtInKotlinEnabled = agpVersion.major >= 9 && builtInKotlin != "false"
+
                 val appProject =
                     createSubproject(
                         tempDir = tempDir,
                         projectName = appConfig.name,
                         declarativelyAppliedPlugins = appConfig.declarativelyAppliedPlugins,
-                        imperativelyAppliedPlugins = appConfig.imperativelyAppliedPlugins
+                        imperativelyAppliedPlugins = appConfig.imperativelyAppliedPlugins,
+                        guardedPlugins = appConfig.guardedPlugins,
+                        builtInKotlinEnabled = builtInKotlinEnabled
                     )
 
                 val pluginProjects =
@@ -1389,7 +1423,9 @@ class FlutterPluginUtilsTest {
                             tempDir = tempDir,
                             projectName = config.name,
                             declarativelyAppliedPlugins = config.declarativelyAppliedPlugins,
-                            imperativelyAppliedPlugins = config.imperativelyAppliedPlugins
+                            imperativelyAppliedPlugins = config.imperativelyAppliedPlugins,
+                            guardedPlugins = config.guardedPlugins,
+                            builtInKotlinEnabled = builtInKotlinEnabled
                         )
                     }
 
@@ -1463,6 +1499,66 @@ class FlutterPluginUtilsTest {
                     verify(exactly = 1) { rootProject.subprojects(any<Action<Project>>()) }
                     verify(exactly = 0) { testProject.appPluginManager.apply("kotlin-android") }
                     verify(exactly = 0) { testProject.plugin1Manager.apply("kotlin-android") }
+                }
+
+                @Test
+                fun `does not list plugins whose KGP declaration is guarded`(
+                    @TempDir tempDir: Path
+                ) {
+                    val testProject =
+                        setupTest(
+                            tempDir = tempDir,
+                            agpVersion = templateAgpVersion,
+                            builtInKotlin = "true",
+                            appConfig = SubprojectConfig("app", declarativelyAppliedPlugins = listOf("com.android.application")),
+                            pluginConfigs =
+                                listOf(
+                                    SubprojectConfig(
+                                        "guarded_plugin",
+                                        imperativelyAppliedPlugins = listOf("com.android.library"),
+                                        guardedPlugins = listOf("kotlin-android")
+                                    ),
+                                    SubprojectConfig(
+                                        "unconditional_plugin",
+                                        imperativelyAppliedPlugins = listOf("com.android.library", "kotlin-android")
+                                    )
+                                )
+                        )
+
+                    executeDetectApplyingKotlinGradlePlugin(testProject)
+
+                    verify {
+                        mockLogger.error(
+                            match {
+                                it.contains("WARNING: Your app uses the following plugins") &&
+                                    it.contains("unconditional_plugin") &&
+                                    !it.contains("guarded_plugin")
+                            }
+                        )
+                    }
+                }
+
+                @Test
+                fun `does not log for app when its KGP declaration is guarded`(
+                    @TempDir tempDir: Path
+                ) {
+                    val testProject =
+                        setupTest(
+                            tempDir = tempDir,
+                            agpVersion = templateAgpVersion,
+                            builtInKotlin = "true",
+                            appConfig =
+                                SubprojectConfig(
+                                    "app",
+                                    imperativelyAppliedPlugins = listOf("com.android.application"),
+                                    guardedPlugins = listOf("kotlin-android")
+                                ),
+                            pluginConfigs = listOf(SubprojectConfig("plugin", declarativelyAppliedPlugins = listOf("com.android.library")))
+                        )
+
+                    executeDetectApplyingKotlinGradlePlugin(testProject)
+
+                    verify(exactly = 0) { mockLogger.error(any()) }
                 }
             }
 
@@ -1549,6 +1645,38 @@ class FlutterPluginUtilsTest {
                         val plugin1Manager = testProject.plugin1Manager
                         verify(exactly = 1) { appPluginManager.apply("kotlin-android") }
                         verify(exactly = 0) { plugin1Manager.apply("kotlin-android") }
+                    }
+
+                    @Test
+                    fun `logs warning when a guarded KGP declaration is applied`(
+                        @TempDir tempDir: Path
+                    ) {
+                        val testProject =
+                            setupTest(
+                                tempDir = tempDir,
+                                agpVersion = templateAgpVersion,
+                                builtInKotlin = "false",
+                                appConfig = SubprojectConfig("app", declarativelyAppliedPlugins = listOf("com.android.application")),
+                                pluginConfigs =
+                                    listOf(
+                                        SubprojectConfig(
+                                            "guarded_plugin",
+                                            imperativelyAppliedPlugins = listOf("com.android.library"),
+                                            guardedPlugins = listOf("kotlin-android")
+                                        )
+                                    )
+                            )
+
+                        executeDetectApplyingKotlinGradlePlugin(testProject)
+
+                        verify {
+                            mockLogger.error(
+                                match {
+                                    it.contains("WARNING: Your app uses the following plugins") &&
+                                        it.contains("guarded_plugin")
+                                }
+                            )
+                        }
                     }
 
                     @Test
